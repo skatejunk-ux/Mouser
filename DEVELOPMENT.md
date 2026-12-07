@@ -151,10 +151,10 @@ The same module owns the SmartShift integration. It prefers the enhanced feature
 
 ### App detector
 
-[`core/app_detector.py`](core/app_detector.py) polls the foreground window every 300ms.
+[`core/app_detector.py`](core/app_detector.py) watches the foreground application and switches profiles when its identity changes.
 
 - **Windows:** `GetForegroundWindow` → `GetWindowThreadProcessId` → process name. UWP apps are resolved via `ApplicationFrameHost.exe` to the actual child process. That resolution enumerates every top-level window and opens each owning process, so `classify_explorer_window()` triages `explorer.exe` windows first: real Explorer surfaces are the app, transient shell windows (taskbar previews, Alt-Tab, context menus) are skipped outright, and any other window is resolved at most once — its handle and class are memoised when nothing is found behind it. Without that triage a context menu or taskbar preview held the foreground and re-ran the full scan three times a second, starving the mouse hook (issue #252).
-- **macOS:** `NSWorkspace.frontmostApplication`.
+- **macOS:** `NSWorkspaceDidActivateApplicationNotification`, with one `frontmostApplication` lookup at startup. If observer registration fails, Mouser falls back to polling. The event-driven path avoids native `GPProcessMonitor` and XPC objects retained by repeated foreground-app lookups during long-running sessions.
 - **Linux:** `xdotool` (X11) and `kdotool` (KDE Wayland). Other Wayland compositors fall back to the default profile.
 
 ### Engine
@@ -348,8 +348,47 @@ $s.Save()
 
 ## Debugging tips
 
+### macOS memory growth
+
+Start with the log: every run writes `[Memory] footprint=… rss=… py_heap_blocks=… threads=… uptime=…`
+at startup and every 10 minutes, and `[MouseHook] PyObjC <version>` when the event tap starts.
+A `footprint` that climbs while `py_heap_blocks` stays flat means native (Foundation/Quartz/IOKit)
+memory, not Python objects. PyObjC <= 13.0 leaks every event an event-tap callback returns; the
+tap entry point works around that (`_TapReturnBox` in `core/mouse_hook_macos.py`), so a build that
+regresses it will show steady growth while scrolling.
+
+Use the standard-library-only diagnostic tool against a running packaged or source
+instance. Find its PID in Activity Monitor, then take a baseline and another sample
+after a period of normal use (replace `12345` with that PID):
+
+```bash
+python3 tools/macos_memory_report.py 12345 --output /tmp/mouser-before.json
+# Continue using the mouse, then sample the same process again.
+python3 tools/macos_memory_report.py 12345 --baseline /tmp/mouser-before.json --output /tmp/mouser-after.json
+```
+
+The JSON reports contain the footprint in bytes, process start time and executable
+path, and aggregate counts/bytes for `CGEvent`, `CGSEventAppendix`, `HIDEvent`,
+`IOHIDManager`, `GPProcessMonitor`, and `NSXPCConnection`. The second report also
+contains deltas. Reports from different process instances are rejected; take a new
+baseline after restarting Mouser. Existing output files are never overwritten.
+
+This invokes Apple's `footprint` and `heap -s`, which can take several minutes and
+temporarily pause the target. Run it manually when investigating, rather than as a
+background poller. If macOS denies inspection, the tool reports an error; do not
+disable SIP to collect a report. A snapshot spans both commands, so it is not an
+atomic measurement. Heap inspection can itself affect timing and memory.
+
+Attach the reports to a memory issue along with Mouser version/commit, macOS
+version, mouse model/connection, elapsed usage time, and whether that interval
+involved movement, scrolling, remapped clicks, or reconnects. Review the executable
+path before sharing. No event payloads, heap contents, or configuration are saved.
+Object growth helps distinguish event retention from reconnect or app-monitor
+growth; counts alone do not prove a particular leak or validate a fix.
+
 - **Thread dump:** `kill -USR1 $(pgrep -f main_qml.py)` triggers `_dump_threads` and prints all stack traces to the terminal — useful for cross-thread freezes without an attached debugger.
 - **Startup timing:** `_t0`–`_t8` markers in `main_qml.py` log per-phase startup costs (env setup, PySide6 imports, core imports). Watch for regressions when adding heavy imports.
 - **HID transport override:** `--hid-backend=iokit|hidapi|auto` lets you isolate transport-specific bugs (e.g. Bolt receivers, BLE quirks).
 - **Logs:** `~/Library/Logs/Mouser/mouser.log`, `%APPDATA%\Mouser\logs\mouser.log`, or `$XDG_STATE_HOME/Mouser/logs/mouser.log`. Stdout is redirected through the rotating file handler; stderr is preserved so logging-handler errors don't recurse.
+- **Memory growth:** the log carries a `[Memory] footprint=… rss=… py_heap_blocks=… threads=… uptime=…` line at startup and every 10 minutes (`core/memory_monitor.py`). If `footprint` climbs while `py_heap_blocks` stays flat, the leak is native (Foundation/Quartz/IOKit), not Python objects. Ask reporters to attach the log; see `MEMORY_LEAK_PLAN.md`.
 - **Linux permissions:** [`core/linux_permissions.py`](core/linux_permissions.py) emits a `LinuxPermissionReport` describing which `/dev/hidraw*`, `/dev/input/event*`, and `/dev/uinput` nodes are blocked. Mouser surfaces this via the UI banner and the log.

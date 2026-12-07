@@ -56,6 +56,20 @@ _kCGEventTapDisabledByTimeout = 0xFFFFFFFE
 _kCGEventTapDisabledByUserInput = 0xFFFFFFFF
 
 
+class _TapReturnBox:
+    # PyObjC (pyobjc-framework-Quartz <= 13.0) never Py_DECREFs the value an
+    # event-tap callback returns -- `m_CGEventTapCallBack` in its
+    # Modules/_callbacks.m converts the result and forgets it -- so each
+    # passed-through event's CGEventRef proxy, and its CGEvent, would live
+    # forever (issues #233, #265, #314). 13.1 added the missing Py_CLEAR.
+    # Returning this one long-lived box instead (PyObjC unwraps
+    # `__pyobjc_object__`) puts the stray reference on the box, and the event
+    # is freed once the next one replaces it. On a fixed PyObjC the box is
+    # simply a harmless one-event holder, so this can stay until the minimum
+    # supported PyObjC is 13.1.
+    __slots__ = ("__pyobjc_object__",)
+
+
 class MouseHook(BaseMouseHook):
     """
     Uses CGEventTap on macOS to intercept mouse button presses and scroll
@@ -76,6 +90,8 @@ class MouseHook(BaseMouseHook):
         self._init_dispatch_queue(maxsize=512)
         self._dispatch_thread = None
         self._first_event_logged = False
+        self._tap_return_box = _TapReturnBox()
+        self._tap_return_box.__pyobjc_object__ = None
 
     def _negate_scroll_axis(self, cg_event, axis):
         for field_name in (
@@ -232,6 +248,12 @@ class MouseHook(BaseMouseHook):
             # covers the second thread that touches Foundation objects.
             with objc.autorelease_pool():
                 self._dispatch(event)
+
+    def _tap_callback_entry(self, proxy, event_type, cg_event, refcon):
+        result = self._event_tap_callback(proxy, event_type, cg_event, refcon)
+        box = self._tap_return_box
+        box.__pyobjc_object__ = result
+        return None if result is None else box
 
     @_autoreleased
     def _event_tap_callback(self, proxy, event_type, cg_event, refcon):
@@ -590,7 +612,7 @@ class MouseHook(BaseMouseHook):
             Quartz.kCGHeadInsertEventTap,
             Quartz.kCGEventTapOptionDefault,
             event_mask,
-            self._event_tap_callback,
+            self._tap_callback_entry,
             None,
         )
 
@@ -603,6 +625,13 @@ class MouseHook(BaseMouseHook):
             return False
 
         print("[MouseHook] CGEventTap created successfully", flush=True)
+        # PyObjC <= 13.0 leaks every event the tap passes through (see
+        # _TapReturnBox); the version in the log tells a bug report whether
+        # the workaround or the upstream fix is doing the work.
+        print(
+            f"[MouseHook] PyObjC {getattr(objc, '__version__', 'unknown')}",
+            flush=True,
+        )
 
         self._tap_source = Quartz.CFMachPortCreateRunLoopSource(None, self._tap, 0)
         Quartz.CFRunLoopAddSource(
